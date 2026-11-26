@@ -586,7 +586,9 @@ pub(super) fn defs() -> Vec<EffectDef> {
                 // Detection: which pixels are the blade (see `filmcraft_render::vfx::blade`)
                 grp(pct("min_brightness", "Minimum Brightness", 86.0), "Detection"),
                 grp(pct("min_color", "Minimum Color", 12.0), "Detection"),
-                grp(px("core_reach", "Core Reach", 10.0, 60.0, 30.0), "Detection"),
+                grp(b("follow_cores", "Follow White Cores", true), "Detection"),
+                grp(px("max_width", "Maximum Blade Width", 30.0, 300.0, 100.0), "Detection"),
+                grp(b("white_blades", "Detect White Blades", false), "Detection"),
                 grp(fs("ignore_thin", "Ignore Thin Lines", 1.0, (0.0, 6.0), (0.0, 6.0), "", 0), "Detection"),
                 grp(fs("min_size", "Minimum Blade Size", 60.0, (0.0, 20000.0), (0.0, 1000.0), "", 0), "Detection"),
                 // Look: what the blade becomes

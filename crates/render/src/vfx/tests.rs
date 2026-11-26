@@ -1694,3 +1694,33 @@ fn energy_blade_flicker_varies_with_time_only_when_asked() {
     assert_eq!(at(0.0, 0.1).px, at(0.0, 0.9).px, "steady without flicker");
     assert!(max_diff(&at(100.0, 0.1), &at(100.0, 0.37)) > 1e-3, "flickers over time");
 }
+
+#[test]
+fn energy_blade_follows_a_white_core_far_beyond_its_coloured_part_but_not_a_big_white_area() {
+    let mut img = solid(240, 100, [0.55; 3]);
+    paint(&mut img, 20..160, 46..54, [1.0, 1.0, 1.0]); // an 8 px blade, clipped white …
+    paint(&mut img, 20..40, 46..54, [0.3, 0.55, 1.0]); // … coloured only over its first 20 px
+    paint(&mut img, 160..220, 25..75, [1.0, 1.0, 1.0]); // a big white area touching the blade's end
+    let m = run("energy_blade", &blade_with_view(1), &img, &cx());
+    assert!(m.get(140, 50)[0] > 0.5, "white part, 100 px from the coloured one: {:?}", m.get(140, 50));
+    assert!(m.get(190, 50)[0] < 0.05, "big white area: {:?}", m.get(190, 50));
+    // switched off, only the coloured part is found
+    let mut e = blade_with_view(1);
+    set(&mut e, "follow_cores", ParamValue::Bool(false));
+    let m = run("energy_blade", &e, &img, &cx());
+    assert!(m.get(30, 50)[0] > 0.5 && m.get(140, 50)[0] < 0.05, "{:?} {:?}", m.get(30, 50), m.get(140, 50));
+}
+
+#[test]
+fn energy_blade_finds_a_fully_white_blade_only_when_asked() {
+    let mut img = solid(240, 100, [0.55; 3]);
+    paint(&mut img, 20..160, 46..54, [1.0, 1.0, 1.0]); // a white blade: no colour anywhere
+    paint(&mut img, 160..220, 25..75, [1.0, 1.0, 1.0]); // a big white area
+    let m = run("energy_blade", &blade_with_view(1), &img, &cx());
+    assert!(m.get(80, 50)[0] < 0.05, "no colour, no blade by default: {:?}", m.get(80, 50));
+    let mut e = blade_with_view(1);
+    set(&mut e, "white_blades", ParamValue::Bool(true));
+    let m = run("energy_blade", &e, &img, &cx());
+    assert!(m.get(80, 50)[0] > 0.5, "white blade: {:?}", m.get(80, 50));
+    assert!(m.get(190, 50)[0] < 0.05, "big white area: {:?}", m.get(190, 50));
+}

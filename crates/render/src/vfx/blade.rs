@@ -5,10 +5,12 @@
 //! 1. **Detection** ([`detect`]): which pixels are the blade? A lit tube *emits* light, so its
 //!    strongest colour channel is close to the maximum whatever its hue, and it is more colourful
 //!    than the room around it. Pixels that are both bright and coloured are *seeds*. A white-hot
-//!    centre is bright but almost colourless, so the seeds are grown a bounded distance into bright
-//!    pixels that stand out from their surroundings (hysteresis). Thin lines (the edge of a coloured
-//!    wall) and small spots (reflections, prints on clothes) are then removed. Every step works on
-//!    each frame alone, so the blade is found again whatever the camera or the actor does.
+//!    centre is bright but almost colourless, so the seeds are followed, along their whole length,
+//!    through *thin* structures that are clearly brighter than their surroundings (a white top-hat:
+//!    the picture minus its grey opening, which keeps only what is narrower than a blade can be; a
+//!    white shirt or wall is too wide to qualify). Thin lines (the edge of a coloured wall) and
+//!    small spots (reflections, prints on clothes) are then removed. Every step works on each frame
+//!    alone, so the blade is found again whatever the camera or the actor does.
 //! 2. **Colour** ([`colour_field`]): the blade keeps its own hue. The colour at a blade pixel is the
 //!    average colour of the blade around it (so a white core takes the hue of its coloured edges),
 //!    made more vivid by a chosen amount.
@@ -22,14 +24,18 @@
 use filmcraft_project::EffectInstance;
 use rayon::prelude::*;
 
-use super::{FxCtx, Image, blur_plane, chv, cv, dec, enc, fv, lerp3, lin, noise1, smoothstep};
+use super::{FxCtx, Image, blur_plane, bv, chv, cv, dec, enc, fv, lerp3, lin, noise1, smoothstep};
 use crate::effects::gaussian;
 
-/// How much brighter than its surroundings (display brightness) a pixel must be to count as the
-/// white-hot core of a blade.
+/// How much brighter than the grey opening (display brightness) a pixel must be to count as part
+/// of the white-hot core of a blade.
 const CORE_CONTRAST: f32 = 0.10;
 /// A core pixel may be this much dimmer than the seed threshold (a core is white, not always clipped).
 const CORE_FLOOR_SLACK: f32 = 0.06;
+/// With Detect White Blades, a pixel this bright and this much brighter than the grey opening is a
+/// seed even without any colour (a fully white blade has none).
+const WHITE_SEED_BRIGHTNESS: f32 = 0.97;
+const WHITE_SEED_CONTRAST: f32 = 0.20;
 /// The halo is a blurred copy of the blade, so it is much dimmer than the blade it comes from.
 /// This gain brings it back up at the default Glow Intensity; the soft saturation in [`glow_screen`]
 /// keeps a thick blade from running away to white.
@@ -64,22 +70,57 @@ fn erode(m: &[bool], w: usize, h: usize) -> Vec<bool> {
     dilate(&background, w, h).into_iter().map(|b| !b).collect()
 }
 
-/// Grow `seed` by up to `steps` pixels, but only into pixels where `allowed` is set.
-fn grow_within(seed: &[bool], allowed: &[bool], w: usize, h: usize, steps: usize) -> Vec<bool> {
+/// Grow `seed` through every 8-connected pixel where `allowed` is set, however far that goes. It is
+/// one flood fill, so the cost does not depend on the length of the blade.
+fn flood_from(seed: &[bool], allowed: &[bool], w: usize, h: usize) -> Vec<bool> {
     let mut m = seed.to_vec();
-    for _ in 0..steps {
-        let grown = dilate(&m, w, h);
-        let mut changed = false;
-        for i in 0..m.len() {
-            let now = m[i] || (grown[i] && allowed[i]);
-            changed |= now != m[i];
-            m[i] = now;
-        }
-        if !changed {
-            break;
-        }
+    let mut stack: Vec<usize> = (0..m.len()).filter(|&i| m[i]).collect();
+    while let Some(i) = stack.pop() {
+        visit_neighbours(i, w, h, |j| {
+            if allowed[j] && !m[j] {
+                m[j] = true;
+                stack.push(j);
+            }
+        });
     }
     m
+}
+
+/// Square window filter on a grey plane: each pixel becomes the `keep`-combination (`f32::min` =
+/// erosion, `f32::max` = dilation) of the `(2·radius + 1)²` window around it. Rows first, then
+/// columns; both passes run in parallel.
+fn square_filter(plane: &[f32], w: usize, h: usize, radius: usize, keep: fn(f32, f32) -> f32) -> Vec<f32> {
+    let mut rows = vec![0.0f32; w * h];
+    rows.par_chunks_mut(w).zip(plane.par_chunks(w)).for_each(|(out, src)| {
+        for (x, o) in out.iter_mut().enumerate() {
+            let (lo, hi) = (x.saturating_sub(radius), (x + radius).min(w - 1));
+            *o = src[lo..=hi].iter().copied().reduce(keep).unwrap_or(src[x]);
+        }
+    });
+    let mut out = vec![0.0f32; w * h];
+    out.par_chunks_mut(w).enumerate().for_each(|(y, row)| {
+        let (lo, hi) = (y.saturating_sub(radius), (y + radius).min(h - 1));
+        row.copy_from_slice(&rows[lo * w..(lo + 1) * w]);
+        for yy in lo + 1..=hi {
+            for (o, &v) in row.iter_mut().zip(&rows[yy * w..(yy + 1) * w]) {
+                *o = keep(*o, v);
+            }
+        }
+    });
+    out
+}
+
+/// Grey opening (erosion then dilation): removes every bright structure narrower than
+/// `2·radius + 1` pixels and keeps everything wider.
+fn grey_open(plane: &[f32], w: usize, h: usize, radius: usize) -> Vec<f32> {
+    square_filter(&square_filter(plane, w, h, radius, f32::min), w, h, radius, f32::max)
+}
+
+/// White top-hat: by how much each pixel is brighter than the opening. It is high on thin bright
+/// structures (a blade) and zero inside and along the edge of wide ones (a shirt, a wall).
+fn thin_bright(brightness: &[f32], w: usize, h: usize, radius: usize) -> Vec<f32> {
+    let opened = grey_open(brightness, w, h, radius);
+    brightness.iter().zip(&opened).map(|(b, o)| (b - o).max(0.0)).collect()
 }
 
 /// Opening: erosion then dilation, `radius` times. Removes structures thinner than `2·radius + 1`
@@ -162,21 +203,31 @@ fn detect(img: &Image, e: &EffectInstance, cx: &FxCtx) -> Vec<f32> {
     let s = cx.px_scale.max(0.05);
     let min_brightness = fv(e, "min_brightness", cx) / 100.0;
     let min_colour = fv(e, "min_color", cx) / 100.0;
-    let reach = (fv(e, "core_reach", cx).max(0.0) * s).round() as usize;
+    let follow = bv(e, "follow_cores");
+    let white_blades = bv(e, "white_blades");
+    let radius = (fv(e, "max_width", cx).max(2.0) * 0.5 * s).round().max(1.0) as usize;
     let thin = (fv(e, "ignore_thin", cx).max(0.0) * s).round() as usize;
     let min_px = (fv(e, "min_size", cx).max(0.0) * s * s) as usize;
 
     let (brightness, colour) = brightness_and_colour(img);
-    let seed: Vec<bool> = brightness.iter().zip(&colour).map(|(&b, &c)| b >= min_brightness && c >= min_colour).collect();
+    let top_hat = if follow || white_blades { thin_bright(&brightness, w, h, radius) } else { Vec::new() };
+    let seed: Vec<bool> = (0..w * h)
+        .map(|i| {
+            let coloured = brightness[i] >= min_brightness && colour[i] >= min_colour;
+            coloured || (white_blades && brightness[i] >= WHITE_SEED_BRIGHTNESS && top_hat[i] >= WHITE_SEED_CONTRAST)
+        })
+        .collect();
     if !seed.contains(&true) {
         return vec![0.0; w * h];
     }
-    // a white-hot core: bright, and clearly brighter than the neighbourhood (mean over a wide window)
-    let surroundings = blur_plane(&brightness, w, h, 20.0 * s);
-    let floor = (min_brightness - CORE_FLOOR_SLACK).max(0.0);
-    let allowed: Vec<bool> = (0..w * h).map(|i| seed[i] || (brightness[i] >= floor && brightness[i] - surroundings[i] >= CORE_CONTRAST)).collect();
-
-    let mut mask = grow_within(&seed, &allowed, w, h, reach);
+    let mut mask = if follow {
+        // a white-hot core: bright, and part of a thin structure that stands out from its surroundings
+        let floor = (min_brightness - CORE_FLOOR_SLACK).max(0.0);
+        let allowed: Vec<bool> = (0..w * h).map(|i| seed[i] || (brightness[i] >= floor && top_hat[i] >= CORE_CONTRAST)).collect();
+        flood_from(&seed, &allowed, w, h)
+    } else {
+        seed
+    };
     mask = open(mask, w, h, thin);
     remove_small(&mut mask, w, h, min_px);
 

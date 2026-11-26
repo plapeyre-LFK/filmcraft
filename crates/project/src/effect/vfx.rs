@@ -13,6 +13,9 @@ use super::{
 
 const IMMERSIVE: &[&str] = &["Video Effects", "Immersive Video"];
 pub(super) const LIGHTS: &[&str] = &["Video Effects", "Lights & Glows"];
+/// Effects of our own design: a separate top-level folder, so the reference catalogue under
+/// `Video Effects` (and the tests that pin it) stay exactly as they are.
+const ORIGINALS: &[&str] = &["FilmCraft", "Lights & Glows"];
 const TIME: &[&str] = &["Video Effects", "Time"];
 pub(super) const UTILITY: &[&str] = &["Video Effects", "Utility"];
 /// Hidden-in-Premiere effects that old projects still render (kept so they round-trip and render).
@@ -571,6 +574,32 @@ pub(super) fn defs() -> Vec<EffectDef> {
                 b("use_color", "Use Glow Color", false),
                 col("color", "Glow Color", [1.0, 0.8, 0.5, 1.0]),
                 ch("mode", "Blending Mode", &["Add", "Screen"], 0),
+            ],
+        ),
+        // ---- FilmCraft originals ----
+        video(
+            "energy_blade",
+            "Energy Blade",
+            ORIGINALS,
+            vec![
+                ch("view", "View", &["Result", "Detected Blade", "Overlay"], 0),
+                // Detection: which pixels are the blade (see `filmcraft_render::vfx::blade`)
+                grp(pct("min_brightness", "Minimum Brightness", 86.0), "Detection"),
+                grp(pct("min_color", "Minimum Color", 12.0), "Detection"),
+                grp(px("core_reach", "Core Reach", 10.0, 60.0, 30.0), "Detection"),
+                grp(fs("ignore_thin", "Ignore Thin Lines", 1.0, (0.0, 6.0), (0.0, 6.0), "", 0), "Detection"),
+                grp(fs("min_size", "Minimum Blade Size", 60.0, (0.0, 20000.0), (0.0, 1000.0), "", 0), "Detection"),
+                // Look: what the blade becomes
+                grp(ch("color_mode", "Color Source", &["From Blade", "Custom"], 0), "Look"),
+                grp(col("color", "Blade Color", [0.3, 0.6, 1.0, 1.0]), "Look"),
+                grp(pct("vividness", "Color Vividness", 70.0), "Look"),
+                grp(pct("core_size", "Core Size", 60.0), "Look"),
+                grp(pct("core_white", "Core Whiteness", 75.0), "Look"),
+                grp(fs("body", "Blade Brightness", 100.0, (0.0, 1000.0), (0.0, 400.0), "%", 0), "Look"),
+                grp(px("glow_size", "Glow Size", 40.0, 1000.0, 300.0), "Look"),
+                grp(fs("glow_intensity", "Glow Intensity", 100.0, (0.0, 1000.0), (0.0, 400.0), "%", 0), "Look"),
+                grp(pct("flicker", "Flicker", 8.0), "Look"),
+                grp(seed(), "Look"),
             ],
         ),
         // ---- Perspective ----

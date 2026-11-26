@@ -100,6 +100,7 @@ const NEW_IDS: &[&str] = &[
     "rgb_split",
     "volumetric_rays",
     "wonder_glow",
+    "energy_blade",
     "long_shadow",
     "brush_strokes",
     "color_emboss",
@@ -1592,4 +1593,104 @@ fn lengths_past_the_picture_keep_their_fade_and_weighting() {
     assert!(shadow_320 < shadow_far, "the fade still follows the requested length: {shadow_320} vs {shadow_far}");
     let (glint_32, glint_320) = (total(&render("glint", 32.0)), total(&render("glint", 320.0)));
     assert!((glint_32 - glint_320).abs() > 0.01 * glint_32.abs(), "glint weighting follows the requested length: {glint_32} vs {glint_320}");
+}
+
+// ---- Energy Blade ---------------------------------------------------------------------------
+
+/// A mid-grey wall with a 6 px thick horizontal tube (rows 38..44) in display colour `tube`.
+fn tube_scene(tube: [f32; 3]) -> Image {
+    let mut img = solid(160, 80, [0.55; 3]);
+    paint(&mut img, 20..140, 38..44, tube);
+    img
+}
+
+/// Fill a rectangle of `img` with a display-encoded colour.
+fn paint(img: &mut Image, xs: std::ops::Range<usize>, ys: std::ops::Range<usize>, c: [f32; 3]) {
+    let l = dec(c);
+    for y in ys {
+        for x in xs.clone() {
+            let i = (y * img.w + x) * 4;
+            img.px[i..i + 4].copy_from_slice(&[l[0], l[1], l[2], 1.0]);
+        }
+    }
+}
+
+fn blade_with_view(view: u32) -> EffectInstance {
+    let mut e = inst("energy_blade");
+    set(&mut e, "view", ParamValue::Choice(view));
+    e
+}
+
+#[test]
+fn energy_blade_detects_a_lit_tube_and_nothing_else() {
+    let img = tube_scene([0.3, 0.55, 1.0]);
+    let m = run("energy_blade", &blade_with_view(1), &img, &cx());
+    assert!(m.get(80, 41)[0] > 0.8, "tube {:?}", m.get(80, 41));
+    assert!(m.get(80, 10)[0] < 0.05, "wall {:?}", m.get(80, 10));
+    assert!(m.get(10, 41)[0] < 0.05, "beside the tube's end {:?}", m.get(10, 41));
+    // a picture with no blade comes back exactly as it was
+    let wall = solid(160, 80, [0.55; 3]);
+    let o = run("energy_blade", &inst("energy_blade"), &wall, &cx());
+    assert_eq!(o.px, wall.px);
+}
+
+#[test]
+fn energy_blade_ignores_thin_lines_and_small_spots() {
+    let mut img = solid(160, 80, [0.55; 3]);
+    paint(&mut img, 20..140, 20..21, [0.3, 0.55, 1.0]); // a 1 px line, like the edge of a coloured wall
+    paint(&mut img, 30..34, 50..54, [0.3, 0.55, 1.0]); // a 4 × 4 spot, like a reflection
+    let m = run("energy_blade", &blade_with_view(1), &img, &cx());
+    let strongest = m.px.as_chunks::<4>().0.iter().map(|p| p[0]).fold(0.0, f32::max);
+    assert!(strongest < 0.05, "detected {strongest}");
+}
+
+#[test]
+fn energy_blade_keeps_a_white_core_between_coloured_edges() {
+    let mut img = solid(160, 80, [0.55; 3]);
+    paint(&mut img, 20..140, 35..45, [1.0, 0.8, 0.55]); // coloured tube …
+    paint(&mut img, 20..140, 38..42, [1.0, 1.0, 1.0]); // … with a clipped white centre
+    paint(&mut img, 100..110, 5..15, [1.0, 1.0, 1.0]); // a white patch far from any colour
+    let m = run("energy_blade", &blade_with_view(1), &img, &cx());
+    assert!(m.get(80, 40)[0] > 0.5, "core {:?}", m.get(80, 40));
+    assert!(m.get(105, 10)[0] < 0.05, "white patch {:?}", m.get(105, 10));
+}
+
+#[test]
+fn energy_blade_halo_takes_the_blade_color_and_stays_local() {
+    for (tube, blue_wins) in [([0.3, 0.5, 1.0], true), ([1.0, 0.35, 0.3], false)] {
+        let img = tube_scene(tube);
+        let mut e = inst("energy_blade");
+        setf(&mut e, "glow_size", 8.0);
+        let o = run("energy_blade", &e, &img, &cx());
+        let (p, q) = (o.get(80, 32), img.get(80, 32)); // 6 px above the tube
+        let added = [p[0] - q[0], p[1] - q[1], p[2] - q[2]];
+        assert!(added.iter().sum::<f32>() > 0.0, "no light added near the tube: {added:?}");
+        assert_eq!(added[2] > added[0], blue_wins, "halo colour {added:?} for tube {tube:?}");
+        assert!(o.get(80, 41)[1] > img.get(80, 41)[1] - 1e-4, "the tube itself got dimmer");
+        assert!(max_diff(&Image { w: 1, h: 1, px: o.get(2, 2).to_vec() }, &Image { w: 1, h: 1, px: img.get(2, 2).to_vec() }) < 5e-3, "far corner lit");
+    }
+}
+
+#[test]
+fn energy_blade_custom_color_overrides_the_blade_hue() {
+    let img = tube_scene([0.3, 0.5, 1.0]);
+    let mut e = inst("energy_blade");
+    set(&mut e, "color_mode", ParamValue::Choice(1));
+    set(&mut e, "color", ParamValue::Color([1.0, 0.1, 0.1, 1.0]));
+    setf(&mut e, "glow_size", 8.0);
+    let o = run("energy_blade", &e, &img, &cx());
+    let (p, q) = (o.get(80, 32), img.get(80, 32));
+    assert!(p[0] - q[0] > p[2] - q[2], "a blue blade must glow red: {p:?} vs {q:?}");
+}
+
+#[test]
+fn energy_blade_flicker_varies_with_time_only_when_asked() {
+    let img = tube_scene([0.3, 0.5, 1.0]);
+    let at = |flicker: f64, seconds: f64| {
+        let mut e = inst("energy_blade");
+        setf(&mut e, "flicker", flicker);
+        run("energy_blade", &e, &img, &FxCtx { seconds, ..cx() })
+    };
+    assert_eq!(at(0.0, 0.1).px, at(0.0, 0.9).px, "steady without flicker");
+    assert!(max_diff(&at(100.0, 0.1), &at(100.0, 0.37)) > 1e-3, "flickers over time");
 }

@@ -11,6 +11,7 @@
 //! (frames for analysis, sequence geometry) — read it through [`FxEnv`]; without an environment
 //! (isolated tests, adjustment layers) they leave the image unchanged.
 
+mod blade;
 mod blur;
 pub(crate) use blur::bokeh;
 pub use blur::{KERNEL_REACH, bokeh_kernel};
@@ -525,6 +526,8 @@ pub fn apply(img: &mut Image, e: &EffectInstance, cx: &FxCtx) -> bool {
         "wonder_glow" => lights::wonder_glow(img, e, cx),
         "lens_flare" => lights::lens_flare(img, e, cx),
         "alpha_glow" => lights::alpha_glow(img, e, cx),
+        // FilmCraft originals
+        "energy_blade" => blade::energy_blade(img, e, cx),
         // Stylize / Perspective / Generate / Legacy & obsolete generators
         "brush_strokes" => stylize::brush_strokes(img, e, cx),
         "color_emboss" => stylize::color_emboss(img, e, cx),

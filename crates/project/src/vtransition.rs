@@ -17,9 +17,10 @@ pub fn effect_folder_label(key: &str) -> &str {
     if key == COLOR_PRESETS_FOLDER_KEY { "Color Grading Presets" } else { key }
 }
 
-/// Top-level Effects panel keys, in their established order.
+/// Top-level Effects panel keys, in their established order. `FilmCraft` holds effects of our own
+/// design, which have no counterpart in the reference catalogue under `Video Effects`.
 pub const EFFECT_TOP_FOLDERS: &[&str] =
-    &["Presets", COLOR_PRESETS_FOLDER_KEY, "Audio Effects", "Audio Transitions", "Video Effects", "Video Transitions", "Legacy"];
+    &["Presets", COLOR_PRESETS_FOLDER_KEY, "Audio Effects", "Audio Transitions", "Video Effects", "Video Transitions", "Legacy", "FilmCraft"];
 
 /// The ten `Video Transitions` sub-folders, in panel order.
 pub const VIDEO_TRANSITION_FOLDERS: &[&str] =

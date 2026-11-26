@@ -421,6 +421,7 @@ pub fn effect_cost_ms(id: &str) -> f64 {
         | "wonder_glow"
         | "edge_glow"
         | "volumetric_rays"
+        | "energy_blade"
         | "brush_strokes"
         | "roughen_edges"
         | "lighting_effects"

@@ -1724,3 +1724,68 @@ fn energy_blade_finds_a_fully_white_blade_only_when_asked() {
     assert!(m.get(80, 50)[0] > 0.5, "white blade: {:?}", m.get(80, 50));
     assert!(m.get(190, 50)[0] < 0.05, "big white area: {:?}", m.get(190, 50));
 }
+
+#[test]
+fn energy_blade_gives_a_white_stretch_the_color_of_its_blade() {
+    let mut img = solid(240, 100, [0.55; 3]);
+    paint(&mut img, 20..160, 46..54, [1.0, 1.0, 1.0]); // a blade, clipped white …
+    paint(&mut img, 20..40, 46..54, [0.3, 0.55, 1.0]); // … coloured (blue) only over its first 20 px
+    let c = run("energy_blade", &blade_with_view(3), &img, &cx()).get(140, 50);
+    assert!(c[2] > 0.5 && c[2] > 2.0 * c[0], "the white stretch should be blue, got {c:?}");
+}
+
+/// A blue tube above a green one on a grey wall.
+fn blue_and_green_tubes() -> Image {
+    let mut img = solid(160, 90, [0.55; 3]);
+    paint(&mut img, 20..140, 20..28, [0.35, 0.5, 1.0]);
+    paint(&mut img, 20..140, 62..70, [0.4, 1.0, 0.5]);
+    img
+}
+
+#[test]
+fn energy_blade_colour_slot_recolours_only_the_blades_it_matches() {
+    let img = blue_and_green_tubes();
+    let render = |slot_on: bool, glow: f64| {
+        let mut e = inst("energy_blade");
+        setf(&mut e, "core_white", 0.0);
+        setf(&mut e, "glow_size", 8.0);
+        set(&mut e, "s1_on", ParamValue::Bool(slot_on));
+        set(&mut e, "s1_from", ParamValue::Color([0.4, 0.6, 1.0, 1.0])); // the blue tube's colour
+        set(&mut e, "s1_to", ParamValue::Color([1.0, 0.1, 0.1, 1.0])); // … becomes red
+        setf(&mut e, "s1_glow", glow);
+        run("energy_blade", &e, &img, &cx())
+    };
+    let (off, on) = (render(false, 100.0), render(true, 100.0));
+    let (blue_off, blue_on) = (off.get(80, 24), on.get(80, 24));
+    assert!(blue_off[2] > blue_off[0], "without the slot the blue tube stays blue {blue_off:?}");
+    assert!(blue_on[0] > blue_on[2], "with the slot the blue tube becomes red {blue_on:?}");
+    let (green_off, green_on) = (off.get(80, 66), on.get(80, 66));
+    assert!(
+        green_on[1] > green_on[0] && max_diff(&Image { w: 1, h: 1, px: green_on.to_vec() }, &Image { w: 1, h: 1, px: green_off.to_vec() }) < 1e-3,
+        "the green tube must not change {green_off:?} {green_on:?}"
+    );
+    // the slot's own glow: none at all, against the full glow
+    let (dark, lit) = (render(true, 0.0).get(80, 14), on.get(80, 14)); // 6 px above the blue tube
+    let wall = img.get(80, 14);
+    assert!(lit[0] > dark[0] + 0.01 && dark[0] < wall[0] + 1e-3, "slot glow {dark:?} vs {lit:?} (wall {wall:?})");
+}
+
+#[test]
+fn energy_blade_body_is_not_tinted_by_another_blades_halo() {
+    let both = blue_and_green_tubes();
+    let mut alone = both.clone();
+    paint(&mut alone, 20..140, 62..70, [0.55; 3]); // the same picture without the green tube
+    let mut e = inst("energy_blade");
+    setf(&mut e, "glow_size", 60.0);
+    setf(&mut e, "glow_intensity", 400.0);
+    let (a, b) = (run("energy_blade", &e, &alone, &cx()).get(80, 24), run("energy_blade", &e, &both, &cx()).get(80, 24));
+    assert!(a.iter().zip(&b).all(|(x, y)| (x - y).abs() < 1e-3), "the blue tube's body changed when a green one appeared: {a:?} vs {b:?}");
+}
+
+#[test]
+fn energy_blade_colour_slot_parameters_exist() {
+    let def = find_effect("energy_blade").unwrap();
+    for id in filmcraft_project::effect::ENERGY_BLADE_SLOT_IDS.iter().flatten() {
+        assert!(def.param(id).is_some(), "no parameter {id}");
+    }
+}

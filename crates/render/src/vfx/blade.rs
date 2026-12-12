@@ -11,17 +11,24 @@
 //!    white shirt or wall is too wide to qualify). Thin lines (the edge of a coloured wall) and
 //!    small spots (reflections, prints on clothes) are then removed. Every step works on each frame
 //!    alone, so the blade is found again whatever the camera or the actor does.
-//! 2. **Colour** ([`colour_field`]): the blade keeps its own hue. The colour at a blade pixel is the
-//!    average colour of the blade around it (so a white core takes the hue of its coloured edges),
-//!    made more vivid by a chosen amount.
-//! 3. **Light** ([`energy_blade`]): the blade pixels are re-lit (coloured body, whiter core) and a
-//!    multi-scale halo of the blade's own colour is added, in linear light, with a slight flicker.
+//! 2. **Colour** ([`blade_colours`]): the blade keeps its own hue. Where the blade has colour, its
+//!    hue is the chroma-weighted mean hue of the blade around the pixel (white pixels weigh nothing,
+//!    so a clipped core does not wash the hue out), made more vivid by a chosen amount. Every other
+//!    blade pixel (a white core, a washed-out stretch) takes the colour of the nearest coloured one
+//!    *along the blade*. A blade whose hue is close to one of four colour slots takes that slot's
+//!    colour and glow instead, which is how each kind of blade gets its own settings.
+//! 3. **Light** ([`energy_blade`]): a multi-scale halo of the blades' colours is added in linear
+//!    light with a slight flicker, then the blade pixels are re-lit over it (coloured body, whiter
+//!    core). The body is drawn last so one blade's halo never tints another blade.
 //!
 //! Conventions match [`crate::vfx`]: the image is premultiplied linear f32, sizes are full-resolution
 //! clip pixels scaled by `FxCtx::px_scale`, and detection reads display-encoded (sRGB) values, which
 //! is how a person judges "bright" and "coloured".
 
+use std::collections::VecDeque;
+
 use filmcraft_project::EffectInstance;
+use filmcraft_project::effect::ENERGY_BLADE_SLOT_IDS;
 use rayon::prelude::*;
 
 use super::{FxCtx, Image, blur_plane, bv, chv, cv, dec, enc, fv, lerp3, lin, noise1, smoothstep};
@@ -32,6 +39,8 @@ use crate::effects::gaussian;
 const CORE_CONTRAST: f32 = 0.10;
 /// A core pixel may be this much dimmer than the seed threshold (a core is white, not always clipped).
 const CORE_FLOOR_SLACK: f32 = 0.06;
+/// Radius (px) of the closing that smooths the outline of the detected blade.
+const CLOSE_RADIUS: f32 = 2.0;
 /// With Detect White Blades, a pixel this bright and this much brighter than the grey opening is a
 /// seed even without any colour (a fully white blade has none).
 const WHITE_SEED_BRIGHTNESS: f32 = 0.97;
@@ -135,6 +144,18 @@ fn open(mut m: Vec<bool>, w: usize, h: usize, radius: usize) -> Vec<bool> {
     m
 }
 
+/// Closing: dilation then erosion, `radius` times. Fills the small notches along the edge of a
+/// blade (and the gaps of a pixel or two inside it), so its outline is smooth.
+fn close(mut m: Vec<bool>, w: usize, h: usize, radius: usize) -> Vec<bool> {
+    for _ in 0..radius {
+        m = dilate(&m, w, h);
+    }
+    for _ in 0..radius {
+        m = erode(&m, w, h);
+    }
+    m
+}
+
 /// Clear every 8-connected group of set pixels smaller than `min_px` pixels.
 fn remove_small(m: &mut [bool], w: usize, h: usize, min_px: usize) {
     if min_px <= 1 {
@@ -229,6 +250,7 @@ fn detect(img: &Image, e: &EffectInstance, cx: &FxCtx) -> Vec<f32> {
         seed
     };
     mask = open(mask, w, h, thin);
+    mask = close(mask, w, h, (CLOSE_RADIUS * s).round() as usize);
     remove_small(&mut mask, w, h, min_px);
 
     // soft edge, so the blade is anti-aliased when it is re-lit
@@ -238,38 +260,159 @@ fn detect(img: &Image, e: &EffectInstance, cx: &FxCtx) -> Vec<f32> {
 
 // ------------------------------------------------------------------ stage 2: colour
 
-/// Make a (linear) colour more vivid: raise its HSV saturation towards 1 by `vividness` (0…1) with
-/// its brightest channel set to 1. Colourless input stays white: its hue would only be noise.
-fn vivid(linear: [f32; 3], vividness: f32) -> [f32; 3] {
-    let e = enc(linear).map(|q| q.clamp(0.0, 1.0));
-    let brightest = e[0].max(e[1]).max(e[2]);
-    if brightest <= 1e-4 {
-        return [1.0; 3];
-    }
-    let n = e.map(|q| q / brightest);
-    let saturation = 1.0 - n[0].min(n[1]).min(n[2]);
-    if saturation < 1e-4 {
-        return [1.0; 3];
-    }
-    let trust = smoothstep(0.03, 0.12, saturation);
-    let target = saturation + (1.0 - saturation) * vividness * trust;
-    let k = target / saturation;
-    dec(n.map(|c| 1.0 - (1.0 - c) * k))
+/// "No colour slot" in [`BladeColour::slot`].
+const NO_SLOT: u8 = u8::MAX;
+/// Least blurred chroma mass (display chroma times matte, averaged over the window) for the blade
+/// to count as coloured around a pixel.
+const COLOUR_MASS: f32 = 0.003;
+/// Matte value from which a pixel may start the colour of its neighbours (the soft edge may not).
+const SOURCE_MATTE: f32 = 0.5;
+
+/// The colour of the blade at one pixel.
+#[derive(Clone, Copy)]
+struct BladeColour {
+    /// The tube's own colour in the footage, made vivid (linear RGB).
+    own: [f32; 3],
+    /// Index of the colour slot it matched, or [`NO_SLOT`].
+    slot: u8,
 }
 
-/// The colour of the blade around every pixel: matte-weighted average of the picture, blurred over
-/// `sigma` pixels (so a white core inherits the hue of its edges), then made vivid.
-fn colour_field(img: &Image, matte: &[f32], sigma: f32, vividness: f32) -> Vec<[f32; 3]> {
-    let mut sum = Image::new(img.w, img.h);
+/// An enabled colour slot: blades whose hue is within `range` degrees of `hue` become `to`.
+struct Slot {
+    hue: f32,
+    range: f32,
+    to: [f32; 3],
+    glow: f32,
+}
+
+/// Hue angle (degrees, 0…360) of a display-encoded colour; `None` for a grey, which has none.
+fn hue_degrees(c: [f32; 3]) -> Option<f32> {
+    let (hi, lo) = (c[0].max(c[1]).max(c[2]), c[0].min(c[1]).min(c[2]));
+    if hi - lo < 1e-4 {
+        return None;
+    }
+    Some((3.0f32.sqrt() * (c[1] - c[2])).atan2(2.0 * c[0] - c[1] - c[2]).to_degrees().rem_euclid(360.0))
+}
+
+/// Shortest distance between two hue angles, in degrees (0…180).
+fn hue_distance(a: f32, b: f32) -> f32 {
+    ((a - b + 180.0).rem_euclid(360.0) - 180.0).abs()
+}
+
+/// The display-encoded colour of hue `hue` and saturation `saturation`, at full brightness (HSV).
+fn hue_colour(hue: f32, saturation: f32) -> [f32; 3] {
+    let channel = |n: f32| {
+        let k = (n + hue / 60.0).rem_euclid(6.0);
+        1.0 - saturation * k.min(4.0 - k).clamp(0.0, 1.0)
+    };
+    [channel(5.0), channel(3.0), channel(1.0)]
+}
+
+/// The vivid (linear) colour of a blade of hue `hue` and saturation `saturation` (that of its
+/// coloured pixels): saturation raised towards 1 by `vividness`, but not for a blade that is nearly
+/// white, whose hue would only be noise.
+fn vivid_colour(hue: f32, saturation: f32, vividness: f32) -> [f32; 3] {
+    let trust = smoothstep(0.03, 0.12, saturation);
+    dec(hue_colour(hue, (saturation + (1.0 - saturation) * vividness * trust).clamp(0.0, 1.0)))
+}
+
+/// The enabled colour slots, by index (`None` for a slot that is off or whose colour is a grey).
+fn read_slots(e: &EffectInstance, cx: &FxCtx) -> Vec<Option<Slot>> {
+    ENERGY_BLADE_SLOT_IDS
+        .iter()
+        .map(|ids| {
+            if !bv(e, ids[0]) {
+                return None;
+            }
+            let from = cv(e, ids[1], cx);
+            Some(Slot {
+                hue: hue_degrees([from[0], from[1], from[2]])?,
+                range: fv(e, ids[2], cx).clamp(1.0, 180.0),
+                to: lin(cv(e, ids[3], cx)),
+                glow: fv(e, ids[4], cx) / 100.0,
+            })
+        })
+        .collect()
+}
+
+/// The slot whose hue is closest to `hue`, if `hue` is within its range.
+fn match_slot(slots: &[Option<Slot>], hue: f32) -> u8 {
+    slots
+        .iter()
+        .enumerate()
+        .filter_map(|(i, s)| s.as_ref().map(|s| (i, hue_distance(hue, s.hue), s.range)))
+        .filter(|&(_, distance, range)| distance <= range)
+        .min_by(|a, b| a.1.total_cmp(&b.1))
+        .map_or(NO_SLOT, |(i, ..)| i as u8)
+}
+
+/// For every pixel, the hue and saturation of the blade around it, or `None` where no coloured blade
+/// pixel is near enough. Both are weighted by chroma: hue as a vector sum, saturation as the mean
+/// chroma of the coloured pixels. A white pixel (chroma 0) counts for nothing, so a clipped core
+/// neither drags the hue nor dilutes the saturation.
+fn hue_evidence(img: &Image, matte: &[f32], sigma: f32) -> Vec<Option<(f32, f32)>> {
+    let mut sum = Image::new(img.w, img.h); // per pixel: Σ c·cos h, Σ c·sin h, Σ c, Σ c² (all times matte)
     sum.px.par_chunks_mut(4).zip(img.px.par_chunks(4)).zip(matte.par_iter()).for_each(|((o, p), &m)| {
         if m <= 0.0 || p[3] <= 1e-6 {
             return;
         }
-        let c = Image::unpremul([p[0], p[1], p[2], p[3]]);
-        o.copy_from_slice(&[c[0] * m, c[1] * m, c[2] * m, m]);
+        let e = enc(Image::unpremul([p[0], p[1], p[2], p[3]])).map(|q| q.clamp(0.0, 1.0));
+        let chroma = e[0].max(e[1]).max(e[2]) - e[0].min(e[1]).min(e[2]);
+        let (cos, sin) = hue_degrees(e).map_or((0.0, 0.0), |h| (h.to_radians().cos(), h.to_radians().sin()));
+        o.copy_from_slice(&[chroma * m * cos, chroma * m * sin, chroma * m, chroma * chroma * m]);
     });
     gaussian(&mut sum, sigma, sigma, false);
-    sum.px.par_chunks(4).map(|q| if q[3] <= 1e-6 { [1.0; 3] } else { vivid([q[0] / q[3], q[1] / q[3], q[2] / q[3]], vividness) }).collect()
+    sum.px
+        .par_chunks(4)
+        .map(|q| (q[2] >= COLOUR_MASS && q[0].hypot(q[1]) > 1e-6).then(|| (q[1].atan2(q[0]).to_degrees().rem_euclid(360.0), (q[3] / q[2]).clamp(0.0, 1.0))))
+        .collect()
+}
+
+/// The colour of the blade at every pixel of the matte (`None` elsewhere, and on blades with no
+/// colour at all). Pixels with colour evidence of their own take it; every other blade pixel takes the
+/// colour of the nearest such pixel *along the blade* (a breadth-first fill, so a crossing blade of
+/// another colour only reaches the pixels that are closer to it).
+fn blade_colours(img: &Image, matte: &[f32], slots: &[Option<Slot>], sigma: f32, vividness: f32) -> Vec<Option<BladeColour>> {
+    let (w, h) = (img.w, img.h);
+    let evidence = hue_evidence(img, matte, sigma);
+    let mut out: Vec<Option<BladeColour>> = vec![None; w * h];
+    let mut queue: VecDeque<usize> = VecDeque::new();
+    for i in 0..w * h {
+        if let (true, Some((hue, chroma))) = (matte[i] >= SOURCE_MATTE, evidence[i]) {
+            out[i] = Some(BladeColour { own: vivid_colour(hue, chroma, vividness), slot: match_slot(slots, hue) });
+            queue.push_back(i);
+        }
+    }
+    while let Some(i) = queue.pop_front() {
+        let colour = out[i];
+        visit_neighbours(i, w, h, |j| {
+            if out[j].is_none() && matte[j] > 0.02 {
+                out[j] = colour;
+                queue.push_back(j);
+            }
+        });
+    }
+    out
+}
+
+/// How blade pixels are coloured: slots first, then Color Source for the other blades.
+struct Look<'a> {
+    custom: bool,
+    custom_colour: [f32; 3],
+    slots: &'a [Option<Slot>],
+}
+
+impl Look<'_> {
+    /// Colour (linear RGB) and glow multiplier of a blade pixel.
+    fn resolve(&self, colour: Option<BladeColour>) -> ([f32; 3], f32) {
+        let slot = colour.and_then(|c| self.slots.get(c.slot as usize)).and_then(Option::as_ref);
+        match (slot, colour) {
+            (Some(s), _) => (s.to, s.glow),
+            (None, Some(c)) if !self.custom => (c.own, 1.0),
+            (None, _) if self.custom => (self.custom_colour, 1.0),
+            _ => ([1.0; 3], 1.0), // a blade with no colour at all stays white
+        }
+    }
 }
 
 // ------------------------------------------------------------------ stage 3: light
@@ -318,25 +461,36 @@ fn show_matte(img: &mut Image, matte: &[f32], view: u32) {
     });
 }
 
-/// Energy Blade: detect the blade, keep its hue, re-light it and add a halo.
+/// "Detected Color" view: every blade in the colour it has in the footage (made vivid), before any
+/// colour slot or Color Source, on black. It shows which colour to pick for a slot.
+fn show_colours(img: &mut Image, matte: &[f32], colours: &[Option<BladeColour>]) {
+    img.px.par_chunks_mut(4).enumerate().for_each(|(i, p)| {
+        let c = colours.get(i).copied().flatten().map_or([0.0; 3], |c| c.own.map(|v| v * matte[i]));
+        p.copy_from_slice(&[c[0], c[1], c[2], 1.0]);
+    });
+}
+
+/// Energy Blade: detect the blades, give each its colour, light it and add a halo.
 pub fn energy_blade(img: &mut Image, e: &EffectInstance, cx: &FxCtx) {
     let (w, h) = (img.w, img.h);
     let s = cx.px_scale.max(0.05);
     let matte = detect(img, e, cx);
     let view = chv(e, "view");
-    if view != 0 {
+    if view == 1 || view == 2 {
         show_matte(img, &matte, view);
         return;
     }
-    if !matte.iter().any(|&m| m > 1e-4) {
+    let any_blade = matte.iter().any(|&m| m > 1e-4);
+    let slots = read_slots(e, cx);
+    let colours = if any_blade { blade_colours(img, &matte, &slots, 5.0 * s, fv(e, "vividness", cx) / 100.0) } else { Vec::new() };
+    if view == 3 {
+        show_colours(img, &matte, &colours);
+        return;
+    }
+    if !any_blade {
         return; // no blade in this frame: leave the picture exactly as it is
     }
-
-    // colour of the blade, per pixel
-    let custom = chv(e, "color_mode") == 1;
-    let custom_colour = lin(cv(e, "color", cx));
-    let field = if custom { Vec::new() } else { colour_field(img, &matte, 4.0 * s, fv(e, "vividness", cx) / 100.0) };
-    let colour_at = |i: usize| if custom { custom_colour } else { field[i] };
+    let look = Look { custom: chv(e, "color_mode") == 1, custom_colour: lin(cv(e, "color", cx)), slots: &slots };
 
     // brightness: flickers slightly, smoothly over time and the same on every render
     let flicker = fv(e, "flicker", cx) / 100.0;
@@ -347,12 +501,12 @@ pub fn energy_blade(img: &mut Image, e: &EffectInstance, cx: &FxCtx) {
     let core_start = 1.0 - 0.95 * (fv(e, "core_size", cx) / 100.0).clamp(0.0, 1.0);
     let core_amount = blur_plane(&matte, w, h, 1.5 * s);
 
-    // halo of the blade's own colour
+    // halo of the blades' own colours (each colour slot has its own glow)
     let mut coloured = Image::new(w, h);
     coloured.px.par_chunks_mut(4).zip(matte.par_iter()).enumerate().for_each(|(i, (o, &m))| {
         if m > 0.0 {
-            let c = colour_at(i);
-            o.copy_from_slice(&[c[0] * m, c[1] * m, c[2] * m, m]);
+            let (c, glow) = look.resolve(colours[i]);
+            o.copy_from_slice(&[c[0] * m * glow, c[1] * m * glow, c[2] * m * glow, m]);
         }
     });
     let sigma = fv(e, "glow_size", cx) * s * 0.5;
@@ -360,18 +514,21 @@ pub fn energy_blade(img: &mut Image, e: &EffectInstance, cx: &FxCtx) {
     let halo_light = if intensity > 0.0 && sigma > 0.3 { Some(halo(&coloured, sigma)) } else { None };
 
     img.px.par_chunks_mut(4).enumerate().for_each(|(i, p)| {
-        let (m, alpha) = (matte[i], p[3]);
+        let alpha = p[3];
+        // the halo goes first and the blade's body is drawn over it, so a blade is never tinted
+        // by the halo of its neighbour
+        if let Some(halo_light) = &halo_light {
+            let l = &halo_light.px[i * 4..i * 4 + 3];
+            glow_screen(p, [l[0] * intensity, l[1] * intensity, l[2] * intensity]);
+        }
+        let m = matte[i];
         if m > 0.0 {
-            let hue = colour_at(i);
+            let (hue, _) = look.resolve(colours[i]);
             let core = smoothstep(core_start, core_start + 0.3, core_amount[i]);
             let light = lerp3(hue, lerp3(hue, [1.0; 3], core_white), core);
             for k in 0..3 {
                 p[k] = p[k] * (1.0 - m) + light[k] * body * alpha * m;
             }
-        }
-        if let Some(halo_light) = &halo_light {
-            let l = &halo_light.px[i * 4..i * 4 + 3];
-            glow_screen(p, [l[0] * intensity, l[1] * intensity, l[2] * intensity]);
         }
     });
 }

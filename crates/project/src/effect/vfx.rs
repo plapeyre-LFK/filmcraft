@@ -105,6 +105,62 @@ fn lighting_effects() -> EffectDef {
     video("lighting_effects", "Lighting Effects", ADJUST, ps)
 }
 
+/// Parameter ids of the four Energy Blade colour slots, each: (use, colour in the video, hue range,
+/// new colour, glow intensity). A slot recolours every blade whose colour is within its hue range.
+pub const ENERGY_BLADE_SLOT_IDS: [[&str; 5]; 4] = [
+    ["s1_on", "s1_from", "s1_range", "s1_to", "s1_glow"],
+    ["s2_on", "s2_from", "s2_range", "s2_to", "s2_glow"],
+    ["s3_on", "s3_from", "s3_range", "s3_to", "s3_glow"],
+    ["s4_on", "s4_from", "s4_range", "s4_to", "s4_glow"],
+];
+const ENERGY_BLADE_SLOT_GROUPS: [&str; 4] = ["Blade Color 1", "Blade Color 2", "Blade Color 3", "Blade Color 4"];
+/// Default (colour in the video, new colour) of each slot: green, violet, blue, orange.
+const ENERGY_BLADE_SLOT_COLORS: [([f32; 4], [f32; 4]); 4] = [
+    ([0.55, 0.95, 0.75, 1.0], [0.2, 1.0, 0.3, 1.0]),
+    ([0.65, 0.55, 1.0, 1.0], [0.65, 0.2, 1.0, 1.0]),
+    ([0.4, 0.6, 1.0, 1.0], [0.15, 0.45, 1.0, 1.0]),
+    ([1.0, 0.7, 0.4, 1.0], [1.0, 0.35, 0.1, 1.0]),
+];
+
+/// Energy Blade: turns a light tube into a blade of light. Detection and look first, then four
+/// colour slots that treat each colour of blade on its own (see `filmcraft_render::vfx::blade`).
+fn energy_blade() -> EffectDef {
+    let mut ps = vec![
+        ch("view", "View", &["Result", "Detected Blade", "Overlay", "Detected Color"], 0),
+        // Detection: which pixels are the blade
+        grp(pct("min_brightness", "Minimum Brightness", 86.0), "Detection"),
+        grp(pct("min_color", "Minimum Color", 12.0), "Detection"),
+        grp(b("follow_cores", "Follow White Cores", true), "Detection"),
+        grp(px("max_width", "Maximum Blade Width", 30.0, 300.0, 100.0), "Detection"),
+        grp(b("white_blades", "Detect White Blades", false), "Detection"),
+        grp(fs("ignore_thin", "Ignore Thin Lines", 1.0, (0.0, 6.0), (0.0, 6.0), "", 0), "Detection"),
+        grp(fs("min_size", "Minimum Blade Size", 60.0, (0.0, 20000.0), (0.0, 1000.0), "", 0), "Detection"),
+        // Look: what the blade becomes
+        grp(ch("color_mode", "Color Source", &["From Blade", "Custom"], 0), "Look"),
+        grp(col("color", "Blade Color", [0.3, 0.6, 1.0, 1.0]), "Look"),
+        grp(pct("vividness", "Color Vividness", 70.0), "Look"),
+        grp(pct("core_size", "Core Size", 60.0), "Look"),
+        grp(pct("core_white", "Core Whiteness", 75.0), "Look"),
+        grp(fs("body", "Blade Brightness", 100.0, (0.0, 1000.0), (0.0, 400.0), "%", 0), "Look"),
+        grp(px("glow_size", "Glow Size", 40.0, 1000.0, 300.0), "Look"),
+        grp(fs("glow_intensity", "Glow Intensity", 100.0, (0.0, 1000.0), (0.0, 400.0), "%", 0), "Look"),
+        grp(pct("flicker", "Flicker", 8.0), "Look"),
+        grp(seed(), "Look"),
+    ];
+    // Colour slots: a blade whose colour in the video is within Hue Range of Color in the Video
+    // takes the slot's New Color and Glow Intensity; other blades follow Color Source.
+    for (i, ids) in ENERGY_BLADE_SLOT_IDS.iter().enumerate() {
+        let group = ENERGY_BLADE_SLOT_GROUPS[i];
+        let (from, to) = ENERGY_BLADE_SLOT_COLORS[i];
+        ps.push(grp(b(ids[0], "Use This Color", false), group));
+        ps.push(grp(col(ids[1], "Color in the Video", from), group));
+        ps.push(grp(fs(ids[2], "Hue Range", 35.0, (1.0, 180.0), (5.0, 90.0), "°", 0), group));
+        ps.push(grp(col(ids[3], "New Color", to), group));
+        ps.push(grp(fs(ids[4], "Glow Intensity", 100.0, (0.0, 1000.0), (0.0, 400.0), "%", 0), group));
+    }
+    video("energy_blade", "Energy Blade", ORIGINALS, ps)
+}
+
 fn immersive() -> Vec<EffectDef> {
     let vr = |id, name, mut ps: Vec<ParamDef>| {
         ps.insert(0, layout());
@@ -577,33 +633,7 @@ pub(super) fn defs() -> Vec<EffectDef> {
             ],
         ),
         // ---- FilmCraft originals ----
-        video(
-            "energy_blade",
-            "Energy Blade",
-            ORIGINALS,
-            vec![
-                ch("view", "View", &["Result", "Detected Blade", "Overlay"], 0),
-                // Detection: which pixels are the blade (see `filmcraft_render::vfx::blade`)
-                grp(pct("min_brightness", "Minimum Brightness", 86.0), "Detection"),
-                grp(pct("min_color", "Minimum Color", 12.0), "Detection"),
-                grp(b("follow_cores", "Follow White Cores", true), "Detection"),
-                grp(px("max_width", "Maximum Blade Width", 30.0, 300.0, 100.0), "Detection"),
-                grp(b("white_blades", "Detect White Blades", false), "Detection"),
-                grp(fs("ignore_thin", "Ignore Thin Lines", 1.0, (0.0, 6.0), (0.0, 6.0), "", 0), "Detection"),
-                grp(fs("min_size", "Minimum Blade Size", 60.0, (0.0, 20000.0), (0.0, 1000.0), "", 0), "Detection"),
-                // Look: what the blade becomes
-                grp(ch("color_mode", "Color Source", &["From Blade", "Custom"], 0), "Look"),
-                grp(col("color", "Blade Color", [0.3, 0.6, 1.0, 1.0]), "Look"),
-                grp(pct("vividness", "Color Vividness", 70.0), "Look"),
-                grp(pct("core_size", "Core Size", 60.0), "Look"),
-                grp(pct("core_white", "Core Whiteness", 75.0), "Look"),
-                grp(fs("body", "Blade Brightness", 100.0, (0.0, 1000.0), (0.0, 400.0), "%", 0), "Look"),
-                grp(px("glow_size", "Glow Size", 40.0, 1000.0, 300.0), "Look"),
-                grp(fs("glow_intensity", "Glow Intensity", 100.0, (0.0, 1000.0), (0.0, 400.0), "%", 0), "Look"),
-                grp(pct("flicker", "Flicker", 8.0), "Look"),
-                grp(seed(), "Look"),
-            ],
-        ),
+        energy_blade(),
         // ---- Perspective ----
         video(
             "long_shadow",
